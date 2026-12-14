@@ -1,8 +1,10 @@
 .DS_Store
+.netrc
 /.build
-/Packages
+/Package.resolved
+/*.xcodeproj
 xcuserdata/
 DerivedData/
-.swiftpm/configuration/registries.json
-.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
-.netrc
+.swiftpm/
+project.xcworkspace/
+IDEWorkspaceChecks.plist

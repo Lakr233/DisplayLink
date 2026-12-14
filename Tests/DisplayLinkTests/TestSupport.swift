@@ -1,8 +1,3 @@
-//
-//  TestSupport.swift
-//  DisplayLink
-//
-
 @testable import DisplayLink
 import XCTest
 #if canImport(UIKit)
@@ -11,12 +6,10 @@ import XCTest
     import AppKit
 #endif
 
-/// Records every frame it receives.
 @MainActor
 final class FrameRecorder: DisplayLinkDelegate {
     private(set) var frames: [DisplayLinkFrame] = []
     private(set) var calledOffMainThread = false
-    /// Runs after the frame is recorded.
     var onFrame: ((DisplayLink, DisplayLinkFrame) -> Void)?
 
     var count: Int {
@@ -32,12 +25,17 @@ final class FrameRecorder: DisplayLinkDelegate {
     }
 }
 
-/// Base class for tests that touch the shared display links. They are
-/// process-wide, so a test that leaks one would make every later assertion
-/// about them meaningless.
 class DisplayLinkTestCase: XCTestCase {
+    @MainActor private static var openWindows: [TestWindow] = []
+
     override func tearDown() {
-        // Let queued main-thread work (CVDisplayLink frames) land.
+        MainActor.assumeIsolated {
+            Self.openWindows.forEach { $0.close() }
+            Self.openWindows.removeAll()
+            SharedDisplayLink.isSuspended = false
+            SharedDisplayLink.lastRebind = 0
+            SharedDisplayLink.makePlatformLink = PlatformLink.init
+        }
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let leaked = MainActor.assumeIsolated { !SharedDisplayLink.links.isEmpty }
         XCTAssertFalse(leaked, "the test leaked a display link")
@@ -45,11 +43,32 @@ class DisplayLinkTestCase: XCTestCase {
     }
 
     @MainActor
+    func makeRecordedLink(
+        context: DisplayLinkContext = .main,
+        range: DisplayLinkFrameRateRange = .default,
+    ) -> (DisplayLink, FrameRecorder) {
+        let recorder = FrameRecorder()
+        let link = DisplayLink(context: context, preferredFrameRateRange: range)
+        link.delegate = recorder
+        return (link, recorder)
+    }
+
+    @MainActor
+    func countFrames(in stream: AsyncStream<DisplayLinkFrame>) -> Task<Int, Never> {
+        Task { @MainActor in
+            var count = 0
+            for await _ in stream {
+                count += 1
+            }
+            return count
+        }
+    }
+
+    @MainActor
     func spinMainRunLoop(for seconds: TimeInterval) {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
-    /// Spins the main run loop until `condition` holds or `timeout` passes.
     @MainActor
     @discardableResult
     func spinMainRunLoop(timeout: TimeInterval = 5, until condition: () -> Bool) -> Bool {
@@ -64,29 +83,39 @@ class DisplayLinkTestCase: XCTestCase {
     }
 
     @MainActor
-    func waitForFrames(_ frames: Int = 1, on recorder: FrameRecorder, timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
+    func waitForFrames(
+        _ frames: Int = 1,
+        on recorder: FrameRecorder,
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+    ) {
         let target = recorder.count + frames
         let arrived = spinMainRunLoop(timeout: timeout) { recorder.count >= target }
         XCTAssertTrue(arrived, "expected \(frames) more frame(s), got \(recorder.count - target + frames)", file: file, line: line)
     }
 
     @MainActor
-    func assertNoFrames(on recorder: FrameRecorder, for seconds: TimeInterval = 0.2, file: StaticString = #filePath, line: UInt = #line) {
+    func assertNoFrames(
+        on recorder: FrameRecorder,
+        for seconds: TimeInterval = 0.2,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+    ) {
         spinMainRunLoop(for: 0.05)
         let before = recorder.count
         spinMainRunLoop(for: seconds)
         XCTAssertEqual(recorder.count, before, "received frames while it should be quiet", file: file, line: line)
     }
 
-    /// A window on screen, and a view inside it. Throws XCTSkip where the test
-    /// process cannot show windows (a bare xctest with UIKit has no app).
     @MainActor
     func makeWindow() throws -> TestWindow {
-        try TestWindow()
+        let window = try TestWindow()
+        Self.openWindows.append(window)
+        return window
     }
 }
 
-/// A real window for context tests, closed by `close()`.
 @MainActor
 final class TestWindow {
     #if canImport(UIKit)
@@ -111,16 +140,15 @@ final class TestWindow {
         }
     #else
         let window: NSWindow
+        let contentView: NSView
 
         init() throws {
-            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            let content = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+            window = NSWindow(contentRect: content.frame, styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSView()
+            window.contentView = content
             window.orderFront(nil)
-        }
-
-        var contentView: NSView {
-            window.contentView!
+            contentView = content
         }
 
         func close() {
