@@ -1,8 +1,3 @@
-//
-//  DisplayLinkContextTests.swift
-//  DisplayLink
-//
-
 @testable import DisplayLink
 import XCTest
 #if canImport(UIKit)
@@ -15,13 +10,10 @@ import XCTest
 final class DisplayLinkContextTests: DisplayLinkTestCase {
     func testViewOutsideAWindowWaitsAndStartsWhenAdded() throws {
         let window = try makeWindow()
-        defer { window.close() }
         let view = PlatformView()
-        let recorder = FrameRecorder()
-        let link = DisplayLink(context: .view(view))
-        link.delegate = recorder
+        let (link, recorder) = makeRecordedLink(context: .view(view))
 
-        XCTAssertNil(link.subscription, "a view outside any window has no display")
+        XCTAssertNil(link.subscription)
         assertNoFrames(on: recorder)
 
         window.contentView.addSubview(view)
@@ -32,13 +24,23 @@ final class DisplayLinkContextTests: DisplayLinkTestCase {
         XCTAssertNil(link.subscription)
         XCTAssertTrue(SharedDisplayLink.links.isEmpty)
         assertNoFrames(on: recorder)
+        withExtendedLifetime(link) {}
     }
 
-    func testAnchorCoversTheViewAndResizesWithIt() throws {
-        let view = PlatformView(frame: CGRect(x: 0, y: 0, width: 120, height: 80))
+    func testAnchorCoversViewResizesAndStaysInvisible() throws {
+        let view = PlatformView(frame: CGRect(x: 20, y: 30, width: 120, height: 80))
         let link = DisplayLink(context: .view(view))
         let anchor = try XCTUnwrap(view.subviews.first as? WindowAnchor)
+
         XCTAssertEqual(anchor.frame, view.bounds)
+        XCTAssertTrue(anchor.isHidden)
+        #if canImport(UIKit)
+            XCTAssertFalse(anchor.isUserInteractionEnabled)
+            XCTAssertFalse(anchor.isAccessibilityElement)
+        #else
+            XCTAssertFalse(anchor.isAccessibilityElement())
+            XCTAssertNil(anchor.hitTest(NSPoint(x: 10, y: 10)))
+        #endif
 
         view.frame.size = CGSize(width: 300, height: 200)
         #if canImport(UIKit)
@@ -51,65 +53,126 @@ final class DisplayLinkContextTests: DisplayLinkTestCase {
     func testViewMovedBetweenWindowsKeepsTicking() throws {
         let first = try makeWindow()
         let second = try makeWindow()
-        defer { first.close(); second.close() }
         let view = PlatformView()
         first.contentView.addSubview(view)
-        let recorder = FrameRecorder()
-        let link = DisplayLink(context: .view(view))
-        link.delegate = recorder
+        let (link, recorder) = makeRecordedLink(context: .view(view))
         waitForFrames(on: recorder)
 
         second.contentView.addSubview(view)
         waitForFrames(3, on: recorder)
-        XCTAssertEqual(link.subscription?.subscriberCount, 1)
+        XCTAssertEqual(link.subscription?.subscribers.count, 1)
+        withExtendedLifetime(link) {}
     }
 
     func testBindingAWindowItself() throws {
         let window = try makeWindow()
-        defer { window.close() }
-        let recorder = FrameRecorder()
         #if canImport(UIKit)
-            let link = DisplayLink(context: .view(window.window))
+            let (link, recorder) = makeRecordedLink(context: .view(window.window))
         #else
-            let link = DisplayLink(context: .view(window.contentView))
+            let (link, recorder) = makeRecordedLink(context: .view(window.contentView))
         #endif
-        link.delegate = recorder
         waitForFrames(3, on: recorder)
+        withExtendedLifetime(link) {}
     }
 
     func testRebindingMovesTheSubscriptionAndTheAnchor() throws {
         let window = try makeWindow()
-        defer { window.close() }
-        let view = PlatformView()
-        window.contentView.addSubview(view)
-        let recorder = FrameRecorder()
-        let link = DisplayLink(context: .view(view))
-        link.delegate = recorder
-        waitForFrames(on: recorder)
-        XCTAssertEqual(view.subviews.count, 1, "the anchor")
+        let viewA = PlatformView()
+        let viewB = PlatformView()
+        window.contentView.addSubview(viewA)
+        window.contentView.addSubview(viewB)
 
-        link.context = .main
-        XCTAssertTrue(view.subviews.isEmpty, "rebinding removes the old anchor")
+        let (link, recorder) = makeRecordedLink(context: .view(viewA))
+        waitForFrames(on: recorder)
+        XCTAssertEqual(viewA.subviews.count, 1)
+        XCTAssertTrue(viewB.subviews.isEmpty)
+
+        link.context = .view(viewB)
+        XCTAssertTrue(viewA.subviews.isEmpty)
+        XCTAssertEqual(viewB.subviews.count, 1)
         waitForFrames(3, on: recorder)
 
-        view.removeFromSuperview()
-        waitForFrames(3, on: recorder) // no longer tied to the view
+        link.context = .main
+        XCTAssertTrue(viewB.subviews.isEmpty)
+        waitForFrames(3, on: recorder)
+
+        viewB.removeFromSuperview()
+        waitForFrames(3, on: recorder)
+
+        link.context = .view(viewA)
+        XCTAssertEqual(viewA.subviews.count, 1)
+        waitForFrames(3, on: recorder)
+        withExtendedLifetime(link) {}
     }
 
-    func testReleasedViewStopsItsLink() throws {
+    func testRemovingAllSubviewsStopsTrackingUntilContextReset() throws {
         let window = try makeWindow()
-        defer { window.close() }
-        let recorder = FrameRecorder()
-        var view: PlatformView? = PlatformView()
-        try window.contentView.addSubview(XCTUnwrap(view))
-        let link = try DisplayLink(context: .view(XCTUnwrap(view)))
-        link.delegate = recorder
-        waitForFrames(on: recorder)
+        let view = PlatformView()
+        let (link, recorder) = makeRecordedLink(context: .view(view))
+        XCTAssertEqual(view.subviews.count, 1)
 
-        view?.removeFromSuperview()
-        view = nil
+        view.subviews.forEach { $0.removeFromSuperview() }
+        XCTAssertTrue(view.subviews.isEmpty)
+
+        window.contentView.addSubview(view)
         XCTAssertNil(link.subscription)
         assertNoFrames(on: recorder)
+
+        link.context = .view(view)
+        XCTAssertEqual(view.subviews.count, 1)
+        XCTAssertNotNil(link.subscription)
+        waitForFrames(3, on: recorder)
+
+        // Ancestor container detach/reattach and cell reuse cycle.
+        let container = PlatformView()
+        view.removeFromSuperview()
+        container.addSubview(view)
+        XCTAssertNil(link.subscription)
+        window.contentView.addSubview(container)
+        waitForFrames(3, on: recorder)
+        container.removeFromSuperview()
+        XCTAssertNil(link.subscription)
+        assertNoFrames(on: recorder)
+        window.contentView.addSubview(container)
+        waitForFrames(3, on: recorder)
+        withExtendedLifetime(link) {}
+    }
+
+    func testReleasedViewStopsItsLinkAndHoldsViewWeakly() throws {
+        let window = try makeWindow()
+        weak var releasedView: PlatformView?
+        let link: DisplayLink
+        let recorder = FrameRecorder()
+        link = autoreleasepool {
+            let view = PlatformView()
+            releasedView = view
+            window.contentView.addSubview(view)
+            let created = DisplayLink(context: .view(view))
+            created.delegate = recorder
+            waitForFrames(on: recorder)
+            view.removeFromSuperview()
+            return created
+        }
+        XCTAssertTrue(spinMainRunLoop { releasedView == nil }, "DisplayLinkContext must hold the view weakly")
+        XCTAssertNil(link.subscription)
+        assertNoFrames(on: recorder)
+
+        // Self-owning view acting as its own delegate must not retain-cycle.
+        final class SelfOwnedCanvas: PlatformView, DisplayLinkDelegate {
+            lazy var link = DisplayLink(context: .view(self))
+            func displayLink(_: DisplayLink, didUpdate _: DisplayLinkFrame) {}
+        }
+        weak var releasedCanvas: SelfOwnedCanvas?
+        autoreleasepool {
+            let canvas = SelfOwnedCanvas()
+            releasedCanvas = canvas
+            canvas.link.delegate = canvas
+            window.contentView.addSubview(canvas)
+            XCTAssertNotNil(canvas.link.subscription)
+            canvas.removeFromSuperview()
+        }
+        XCTAssertTrue(spinMainRunLoop { releasedCanvas == nil }, "self-owning delegate view must not retain-cycle")
+        withExtendedLifetime(link) {}
     }
 
     func testReleasingTheLinkRemovesItsAnchor() {
@@ -121,47 +184,37 @@ final class DisplayLinkContextTests: DisplayLinkTestCase {
         withExtendedLifetime(link) {}
     }
 
-    func testAnchorIsInvisibleToLayoutAndInput() {
-        let view = PlatformView()
-        let link = DisplayLink(context: .view(view))
-        let anchor = view.subviews.first
-        XCTAssertNotNil(anchor)
-        XCTAssertEqual(anchor?.isHidden, true)
-        XCTAssertEqual(anchor?.frame, .zero)
-        #if canImport(UIKit)
-            XCTAssertEqual(anchor?.isUserInteractionEnabled, false)
-            XCTAssertEqual(anchor?.isAccessibilityElement, false)
-        #else
-            XCTAssertEqual(anchor?.isAccessibilityElement(), false)
-        #endif
-        withExtendedLifetime(link) {}
-    }
-
     #if !os(visionOS)
-        func testScreenContextTicks() {
+        func testScreenContextTicks() throws {
             #if canImport(UIKit)
                 let screen = UIScreen.main
             #else
-                guard let screen = NSScreen.screens.first else { return }
+                guard let screen = NSScreen.screens.first else {
+                    throw XCTSkip("no connected screen")
+                }
             #endif
-            let recorder = FrameRecorder()
-            let link = DisplayLink(context: .screen(screen))
-            link.delegate = recorder
+            let (link, recorder) = makeRecordedLink(context: .screen(screen))
             waitForFrames(3, on: recorder)
             let main = DisplayLink()
-            XCTAssertTrue(link.subscription === main.subscription, "the primary screen is the main display")
+            XCTAssertTrue(link.subscription === main.subscription)
+            withExtendedLifetime((link, main)) {}
+        }
+    #endif
+
+    #if !canImport(UIKit) && canImport(AppKit)
+        func testDisconnectedDisplayIsNotConnected() {
+            XCTAssertFalse(Display(id: CGDirectDisplayID.max).isConnected)
         }
     #endif
 
     func testViewAndMainOnTheSameDisplayShareOneSystemLink() throws {
         let window = try makeWindow()
-        defer { window.close() }
         let view = PlatformView()
         window.contentView.addSubview(view)
         let bound = DisplayLink(context: .view(view))
         let main = DisplayLink()
-        // A single-display machine: both resolve to the same display.
         XCTAssertTrue(bound.subscription === main.subscription)
         XCTAssertEqual(SharedDisplayLink.links.count, 1)
+        withExtendedLifetime((bound, main)) {}
     }
 }

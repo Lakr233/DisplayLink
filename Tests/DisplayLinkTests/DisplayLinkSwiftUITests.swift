@@ -1,21 +1,16 @@
-//
-//  DisplayLinkSwiftUITests.swift
-//  DisplayLink
-//
-
 @testable import DisplayLink
 import SwiftUI
 import XCTest
 
-/// Observed by the hosted view; every frame bumps `frame`, so the view
-/// re-renders (and rebuilds the modifier) once per refresh.
 @MainActor
 private final class Probe: ObservableObject {
     @Published var frame = 0
     @Published var isPaused = false
     @Published var range = DisplayLinkFrameRateRange.default
+    @Published var useSecondAction = false
     var renders = 0
     var maxSubscribers = 0
+    var secondActionCalls = 0
 }
 
 private struct ProbeView: View {
@@ -25,41 +20,50 @@ private struct ProbeView: View {
         probe.renders += 1
         return Text("\(probe.frame)")
             .onDisplayLink(preferredFrameRateRange: probe.range, isPaused: probe.isPaused) { _ in
-                let subscribers = SharedDisplayLink.links.values.map(\.subscriberCount).reduce(0, +)
+                let subscribers = SharedDisplayLink.links.values.map(\.subscribers.count).reduce(0, +)
                 probe.maxSubscribers = max(probe.maxSubscribers, subscribers)
-                probe.frame += 1
+                if probe.useSecondAction {
+                    probe.secondActionCalls += 1
+                } else {
+                    probe.frame += 1
+                }
             }
     }
 }
 
 @MainActor
 final class DisplayLinkSwiftUITests: DisplayLinkTestCase {
+    private static var hostingControllers: [AnyObject] = []
+
+    override func tearDown() {
+        MainActor.assumeIsolated { Self.hostingControllers.removeAll() }
+        super.tearDown()
+    }
+
     func testKeepsOneLinkAcrossRendersAndStopsWhenRemoved() throws {
         let window = try makeWindow()
-        defer { window.close() }
         let probe = Probe()
-        let host = host(ProbeView(probe: probe), in: window)
+        let host = try host(ProbeView(probe: probe), in: window)
 
-        XCTAssertTrue(spinMainRunLoop { probe.frame >= 30 }, "the action did not drive the view")
-        XCTAssertGreaterThan(probe.renders, 10, "the view did not re-render per frame")
-        XCTAssertEqual(probe.maxSubscribers, 1, "re-rendering created extra links")
+        XCTAssertTrue(spinMainRunLoop { probe.frame >= 30 })
+        XCTAssertGreaterThan(probe.renders, 10)
+        XCTAssertEqual(probe.maxSubscribers, 1)
 
         host.removeFromSuperview()
-        XCTAssertTrue(spinMainRunLoop { SharedDisplayLink.links.isEmpty }, "the link outlived the view")
+        XCTAssertTrue(spinMainRunLoop { SharedDisplayLink.links.isEmpty })
         let stopped = probe.frame
         spinMainRunLoop(for: 0.2)
-        XCTAssertEqual(probe.frame, stopped, "ticked after the view went away")
+        XCTAssertEqual(probe.frame, stopped)
     }
 
     func testIsPausedAndRangeReachTheLink() throws {
         let window = try makeWindow()
-        defer { window.close() }
         let probe = Probe()
-        _ = host(ProbeView(probe: probe), in: window)
+        _ = try host(ProbeView(probe: probe), in: window)
         XCTAssertTrue(spinMainRunLoop { probe.frame >= 3 })
 
         probe.isPaused = true
-        XCTAssertTrue(spinMainRunLoop { SharedDisplayLink.links.isEmpty }, "pausing keeps the link subscribed")
+        XCTAssertTrue(spinMainRunLoop { SharedDisplayLink.links.isEmpty })
         let paused = probe.frame
         spinMainRunLoop(for: 0.2)
         XCTAssertEqual(probe.frame, paused)
@@ -71,9 +75,31 @@ final class DisplayLinkSwiftUITests: DisplayLinkTestCase {
         XCTAssertEqual(SharedDisplayLink.links.values.first?.key.frameRateRange, range)
     }
 
-    private func host(_ view: some View, in window: TestWindow) -> PlatformView {
+    func testUpdatedActionClosureAndInitialPausedState() throws {
+        let window = try makeWindow()
+        let probe = Probe()
+        probe.isPaused = true
+        _ = try host(ProbeView(probe: probe), in: window)
+        spinMainRunLoop(for: 0.1)
+        XCTAssertTrue(SharedDisplayLink.links.isEmpty)
+        XCTAssertEqual(probe.frame, 0)
+
+        probe.useSecondAction = true
+        probe.isPaused = false
+        XCTAssertTrue(spinMainRunLoop { probe.secondActionCalls >= 3 })
+        XCTAssertEqual(probe.frame, 0)
+
+        // Default-argument overload compiles and ticks.
+        var defaultCalls = 0
+        _ = try host(Text("default").onDisplayLink { _ in defaultCalls += 1 }, in: window)
+        XCTAssertTrue(spinMainRunLoop { defaultCalls >= 2 })
+    }
+
+    private func host(_ view: some View, in window: TestWindow) throws -> PlatformView {
         #if canImport(UIKit)
-            let host = UIHostingController(rootView: view).view!
+            let controller = UIHostingController(rootView: view)
+            Self.hostingControllers.append(controller)
+            let host = try XCTUnwrap(controller.view)
         #else
             let host = NSHostingView(rootView: view)
         #endif

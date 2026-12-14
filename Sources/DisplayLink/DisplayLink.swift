@@ -1,80 +1,112 @@
-//
-//  DisplayLink.swift
-//  DisplayLink
-//
-//  Created by 秋星桥 on 2024/8/13.
-//
-
 import Foundation
 
-/// Receives a ``DisplayLink``'s frames inside the display refresh, which is
-/// where rendering work belongs: it must finish by
-/// ``DisplayLinkFrame/targetTimestamp``.
 @MainActor
 public protocol DisplayLinkDelegate: AnyObject {
     func displayLink(_ displayLink: DisplayLink, didUpdate frame: DisplayLinkFrame)
 }
 
-/// Delivers one frame per refresh of the display its ``context`` resolves to,
-/// on the main thread.
-///
-/// Links asking for the same frame rate on the same display share one system
-/// link and are called in the order they were created. A link ticks while its
-/// context resolves to a display, it is not paused, and the app is in the
-/// foreground; otherwise it costs nothing.
+public struct DisplayLinkFrame: Sendable, Equatable {
+    public let timestamp: TimeInterval
+    public let targetTimestamp: TimeInterval
+
+    public var duration: TimeInterval {
+        targetTimestamp - timestamp
+    }
+
+    public init(timestamp: TimeInterval, targetTimestamp: TimeInterval) {
+        self.timestamp = timestamp
+        self.targetTimestamp = targetTimestamp
+    }
+}
+
+public struct DisplayLinkFrameRateRange: Sendable, Hashable {
+    public var minimum: Float
+    public var maximum: Float
+    public var preferred: Float
+
+    public init(minimum: Float = 60, maximum: Float = 120, preferred: Float = 120) {
+        self.minimum = minimum
+        self.maximum = maximum
+        self.preferred = preferred
+    }
+
+    public static let `default` = DisplayLinkFrameRateRange()
+
+    var normalized: DisplayLinkFrameRateRange {
+        guard minimum != 0 || maximum != 0 || preferred != 0 else { return self }
+        let maximum = maximum.isFinite && maximum > 0 ? maximum : Self.default.maximum
+        let minimum = minimum.isFinite && minimum > 0 ? min(minimum, maximum) : min(1, maximum)
+        let preferred = preferred.isFinite && preferred != 0 ? min(max(preferred, minimum), maximum) : 0
+        return DisplayLinkFrameRateRange(minimum: minimum, maximum: maximum, preferred: preferred)
+    }
+}
+
 @MainActor
 public final class DisplayLink {
-    /// Held weakly, so an owner can be its link's delegate.
     public weak var delegate: (any DisplayLinkDelegate)?
 
     public var context: DisplayLinkContext {
         didSet { contextDidChange() }
     }
 
-    /// The frame rate this link asks the display for.
     public var preferredFrameRateRange: DisplayLinkFrameRateRange {
-        didSet { rebind() }
+        didSet {
+            guard preferredFrameRateRange != oldValue else { return }
+            rebind()
+        }
     }
 
     public var isPaused = false {
-        didSet { rebind() }
+        didSet {
+            guard isPaused != oldValue else { return }
+            rebind()
+        }
     }
 
-    /// The display link this one receives frames from, nil while not ticking.
-    private(set) var subscription: SharedDisplayLink?
-    /// Creation order, which decides the order links on one system link are called in.
+    fileprivate(set) nonisolated(unsafe) var subscription: SharedDisplayLink?
     let order: UInt64
-    private var anchor: WindowAnchor?
-    private var continuations: [UUID: AsyncStream<DisplayLinkFrame>.Continuation] = [:]
+    private nonisolated(unsafe) var anchor: WindowAnchor?
+    private(set) nonisolated(unsafe) var continuations: [UInt64: AsyncStream<DisplayLinkFrame>.Continuation] = [:]
 
     public init(context: DisplayLinkContext = .main, preferredFrameRateRange: DisplayLinkFrameRateRange = .default) {
+        _ = SharedDisplayLink.systemEventsObserved
         self.context = context
         self.preferredFrameRateRange = preferredFrameRateRange
-        Self.createdCount += 1
-        order = Self.createdCount
-        Self.instances[ObjectIdentifier(self)] = Instance(link: self)
+        order = Self.allocateID()
+        Self.instances[order] = WeakLink(order: order, link: self)
         contextDidChange()
     }
 
     deinit {
-        let id = ObjectIdentifier(self)
-        MainActor.assumeIsolated {
-            subscription?.remove(id)
-            anchor?.removeFromSuperview()
-            continuations.values.forEach { $0.finish() }
-            Self.instances[id] = nil
+        let order = order
+        let subscription = subscription
+        let anchor = anchor
+        let continuations = continuations
+        self.subscription = nil
+        self.anchor = nil
+        self.continuations = [:]
+        continuations.values.forEach { $0.finish() }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                subscription?.remove(order)
+                anchor?.removeFromSuperview()
+                Self.instances[order] = nil
+            }
+        } else {
+            Task { @MainActor [subscription = consume subscription, anchor = consume anchor] in
+                subscription?.remove(order)
+                anchor?.removeFromSuperview()
+                Self.instances[order] = nil
+            }
         }
     }
 
-    /// The same frames as the delegate, as an async sequence, for work that
-    /// can run a moment after the refresh. Each access starts a new sequence.
-    /// It buffers only the newest frame: a consumer that falls behind skips
-    /// frames instead of queuing them.
     public var frames: AsyncStream<DisplayLinkFrame> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let id = UUID()
+            let id = Self.allocateID()
             continuations[id] = continuation
-            continuation.onTermination = { [weak self] _ in
+            continuation.onTermination = { [weak self] reason in
+                guard case .cancelled = reason else { return }
                 Task { @MainActor in self?.continuations[id] = nil }
             }
         }
@@ -86,35 +118,115 @@ public final class DisplayLink {
         rebind()
     }
 
-    /// Moves the subscription to the system link for the display the context
-    /// resolves to now and the rate this link asks for.
     func rebind() {
-        let target = isPaused ? nil : context.display.map {
-            SharedDisplayLink.link(for: .init(display: $0, frameRateRange: preferredFrameRateRange.normalized))
+        let key = isPaused ? nil : context.display.map {
+            SharedDisplayLink.Key(display: $0, frameRateRange: preferredFrameRateRange.normalized)
         }
-        guard target !== subscription else { return }
-        subscription?.remove(ObjectIdentifier(self))
-        subscription = target
-        target?.add(self)
+        guard key != subscription?.key else { return }
+        subscription?.remove(order)
+        subscription = nil
+        if let key {
+            SharedDisplayLink.subscribe(self, for: key)
+        }
     }
 
-    func deliver(_ frame: DisplayLinkFrame, from source: SharedDisplayLink) {
-        // An earlier subscriber's callback can rebind this link mid-frame.
-        guard subscription === source else { return }
-        delegate?.displayLink(self, didUpdate: frame)
-        continuations.values.forEach { $0.yield(frame) }
+    private static var instances: [UInt64: WeakLink] = [:]
+    private static var nextID: UInt64 = 0
+
+    private static func allocateID() -> UInt64 {
+        nextID += 1
+        return nextID
     }
-
-    // MARK: - Every live link, for events that can change any link's display
-
-    private struct Instance {
-        weak var link: DisplayLink?
-    }
-
-    private static var instances: [ObjectIdentifier: Instance] = [:]
-    private static var createdCount: UInt64 = 0
 
     static func rebindAll() {
-        Array(instances.values).forEach { $0.link?.rebind() }
+        instances.values.forEach { $0.link?.rebind() }
+    }
+}
+
+struct WeakLink {
+    let order: UInt64
+    weak var link: DisplayLink?
+}
+
+@MainActor
+final class SharedDisplayLink {
+    struct Key: Hashable {
+        let display: Display
+        let frameRateRange: DisplayLinkFrameRateRange
+    }
+
+    private(set) static var links: [Key: SharedDisplayLink] = [:]
+    static let systemEventsObserved: Void = observeSystemEvents()
+    static var makePlatformLink: @MainActor (
+        Display,
+        DisplayLinkFrameRateRange,
+        @escaping @MainActor (DisplayLinkFrame) -> Void,
+    ) -> PlatformLink? = PlatformLink.init
+
+    static var isSuspended = false {
+        didSet { links.values.forEach { $0.updatePlatformLink() } }
+    }
+
+    static var lastRebind: TimeInterval = 0
+
+    static func subscribe(_ link: DisplayLink, for key: Key) {
+        let target = links[key] ?? {
+            let created = SharedDisplayLink(key: key)
+            links[key] = created
+            return created
+        }()
+        link.subscription = target
+        let index = target.subscribers.lastIndex { $0.order < link.order }.map { $0 + 1 } ?? 0
+        target.subscribers.insert(WeakLink(order: link.order, link: link), at: index)
+        target.updatePlatformLink()
+    }
+
+    static func displaysDidChange() {
+        DisplayLink.rebindAll()
+        links.values.forEach { $0.updatePlatformLink() }
+    }
+
+    let key: Key
+    private(set) var subscribers: [WeakLink] = []
+    private(set) var platformLink: PlatformLink?
+    private var platformLinkGeneration: UInt64 = 0
+
+    private init(key: Key) {
+        self.key = key
+    }
+
+    func remove(_ order: UInt64) {
+        subscribers.removeAll { $0.order == order }
+        if subscribers.isEmpty {
+            Self.links[key] = nil
+            platformLinkGeneration &+= 1
+            platformLink = nil
+        }
+    }
+
+    private func updatePlatformLink() {
+        if Self.isSuspended || subscribers.isEmpty {
+            platformLinkGeneration &+= 1
+            platformLink = nil
+        } else if platformLink == nil {
+            platformLinkGeneration &+= 1
+            let generation = platformLinkGeneration
+            platformLink = Self.makePlatformLink(key.display, key.frameRateRange) { [weak self] frame in
+                guard let self, platformLink != nil, platformLinkGeneration == generation else { return }
+                deliver(frame)
+            }
+        }
+    }
+
+    func deliver(_ frame: DisplayLinkFrame) {
+        if frame.timestamp - Self.lastRebind >= 1 {
+            Self.lastRebind = frame.timestamp
+            DisplayLink.rebindAll()
+        }
+        for subscriber in subscribers {
+            guard let link = subscriber.link, link.subscription === self else { continue }
+            link.delegate?.displayLink(link, didUpdate: frame)
+            link.continuations.values.forEach { $0.yield(frame) }
+        }
     }
 }
